@@ -1,0 +1,31 @@
+[package]
+name = "acrf-annotation-tool-gpui"
+version = "0.0.1"
+edition = "2024"
+
+[dependencies]
+flate2 = "1"
+gpuicn = "=0.16.2"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "x11", "component"] }
+gpui-icons = "0.11.0"
+image = { version = "0.25", default-features = false }
+libloading = "0.8"
+lopdf = { version = "0.48", default-features = false }
+quick-xml = "0.41"
+regex = "1"
+rfd = "0.15"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subsetter = { version = "0.2", default-features = false }
+ttf-parser = "0.25"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

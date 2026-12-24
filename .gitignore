@@ -1,0 +1,9 @@
+# Rust build output
+/target/
+
+# Packaged release artifacts
+/dist/
+
+# Local scratch / tooling data
+/vibe_images/
+/.workbuddy-ai/
