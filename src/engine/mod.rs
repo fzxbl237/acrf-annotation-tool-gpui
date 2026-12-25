@@ -5,6 +5,7 @@ pub mod pdfium;
 pub mod project;
 pub mod resources;
 pub mod suggest;
+pub mod updater;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,7 +68,14 @@ impl Engine {
         bytes: Vec<u8>,
         source_path: Option<PathBuf>,
     ) -> Result<Opened, String> {
-        let data: Arc<[u8]> = Arc::from(bytes);
+        self.open_arc(Arc::from(bytes), source_path)
+    }
+
+    pub fn open_arc(
+        &mut self,
+        data: Arc<[u8]>,
+        source_path: Option<PathBuf>,
+    ) -> Result<Opened, String> {
         let candidate = PdfiumDocument::open(Arc::clone(&data))?;
         let annotations = pdf_annot::load_free_text_annotations(&data)?;
         let pages = candidate.pages.clone();
@@ -83,8 +91,13 @@ impl Engine {
         self.current_path = None;
     }
 
+    #[allow(dead_code)]
     pub fn snapshot_bytes(&self) -> Option<Vec<u8>> {
         self.snapshot.as_deref().map(|bytes| bytes.to_vec())
+    }
+
+    pub fn snapshot_arc(&self) -> Option<Arc<[u8]>> {
+        self.snapshot.as_ref().map(Arc::clone)
     }
 
     pub fn render(&mut self, page: usize, scale: f64) -> Result<Frame, String> {

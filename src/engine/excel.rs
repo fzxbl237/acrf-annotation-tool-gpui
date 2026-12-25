@@ -335,11 +335,13 @@ fn try_import_worksheet(xml: &str, shared_strings: &[String]) -> Result<Option<V
                         .as_deref()
                         .and_then(parse_column_index)
                         .unwrap_or(next_col);
-                    next_col = next_col.max(col + 1);
-                    while cur_row.len() <= col {
-                        cur_row.push(None);
+                    next_col = next_col.max(col.saturating_add(1));
+                    if col < HEADERS.len() {
+                        while cur_row.len() <= col {
+                            cur_row.push(None);
+                        }
+                        cur_row[col] = Some(String::new());
                     }
-                    cur_row[col] = Some(String::new());
                 }
             }
             Ok(Event::Text(e)) if in_cell && (in_v || in_t) => {
@@ -368,11 +370,13 @@ fn try_import_worksheet(xml: &str, shared_strings: &[String]) -> Result<Option<V
                     } else if cell_type.eq_ignore_ascii_case("b") {
                         val = if val == "1" { "TRUE".to_owned() } else { "FALSE".to_owned() };
                     }
-                    next_col = next_col.max(cell_col + 1);
-                    while cur_row.len() <= cell_col {
-                        cur_row.push(None);
+                    next_col = next_col.max(cell_col.saturating_add(1));
+                    if cell_col < HEADERS.len() {
+                        while cur_row.len() <= cell_col {
+                            cur_row.push(None);
+                        }
+                        cur_row[cell_col] = Some(val);
                     }
-                    cur_row[cell_col] = Some(val);
                 }
                 b"row" if in_row => {
                     in_row = false;
@@ -419,7 +423,10 @@ fn parse_annotation(values: &[Option<String>]) -> Row {
             callout_y2: parse_double(get(18), 0.0),
             callout_arm_length: parse_double(get(19), 8.0),
             callout_width: parse_double(get(20), 40.0),
-            callout_is_left: if values.len() > 21 { parse_bool(get(21)) } else { true },
+            callout_is_left: {
+                let raw = get(21).trim();
+                if raw.is_empty() { true } else { parse_bool(raw) }
+            },
         },
         is_highlighted: values.len() > 22 && parse_bool(get(22)),
         is_selected: false,
@@ -763,4 +770,55 @@ fn cell_ref(col: usize, row: usize) -> String {
     let mut s: String = letters.into_iter().collect();
     s.push_str(&row.to_string());
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_import_worksheet_ignores_stray_high_columns() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Form名称</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>页码</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>变量名称</t></is></c>
+      <c r="XFD1"/>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>DM</t></is></c>
+      <c r="B2"><v>3</v></c>
+      <c r="C2" t="inlineStr"><is><t>SEX</t></is></c>
+      <c r="XFD2" t="inlineStr"><is><t>stray</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+        let rows = try_import_worksheet(xml, &[]).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].form_name.as_deref(), Some("DM"));
+        assert_eq!(rows[0].page_num, 3);
+        assert_eq!(rows[0].var_name, "SEX");
+        assert!(rows[0].callout.callout_is_left);
+    }
+
+    #[test]
+    fn parse_annotation_defaults_blank_callout_is_left_to_true() {
+        let mut vals: Vec<Option<String>> = vec![None; 23];
+        vals[21] = Some("   ".to_owned());
+        assert!(parse_annotation(&vals).callout.callout_is_left);
+
+        vals[21] = Some("FALSE".to_owned());
+        assert!(!parse_annotation(&vals).callout.callout_is_left);
+
+        vals[21] = Some("0".to_owned());
+        assert!(!parse_annotation(&vals).callout.callout_is_left);
+
+        vals[21] = Some("TRUE".to_owned());
+        assert!(parse_annotation(&vals).callout.callout_is_left);
+
+        vals[21] = None;
+        assert!(parse_annotation(&vals).callout.callout_is_left);
+    }
 }

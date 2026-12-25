@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -9,11 +9,10 @@ use flate2::Compression;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use regex::Regex;
 use subsetter::{subset, GlyphRemapper};
-use ttf_parser::Face;
 
 use crate::model::{Annotation, Border, Horizontal, Vertical};
 
-use super::resources::{font_bytes, FontFace};
+use super::resources::{font_bytes, font_face, FontFace};
 
 pub fn load_free_text_annotations(pdf_bytes: &[u8]) -> Result<Vec<Annotation>, String> {
     let doc = Document::load_mem(pdf_bytes)
@@ -41,10 +40,10 @@ pub fn load_free_text_annotations(pdf_bytes: &[u8]) -> Result<Vec<Annotation>, S
             if !is_free_text(dict) {
                 continue;
             }
-            if dict_bool(dict, b"PdfViewerDomainAnnotation").unwrap_or(false) {
+            if dict_bool(&doc, dict, b"PdfViewerDomainAnnotation").unwrap_or(false) {
                 continue;
             }
-            let Some((x1, y1, x2, y2)) = dict_rect(dict, b"Rect") else {
+            let Some((x1, y1, x2, y2)) = dict_rect(&doc, dict, b"Rect") else {
                 continue;
             };
             let (rx1, rx2) = (x1.min(x2), x1.max(x2));
@@ -59,42 +58,30 @@ pub fn load_free_text_annotations(pdf_bytes: &[u8]) -> Result<Vec<Annotation>, S
             m.width = (rx2 - rx1).max(40.0);
             m.height = (ry2 - ry1).max(20.0);
             m.text = dict_string(&doc, dict, b"Contents").unwrap_or_default();
-            m.callout.callout_enabled = dict_bool(dict, b"PdfViewerCalloutEnabled").unwrap_or(false);
-            m.callout.callout_is_left = dict_bool(dict, b"PdfViewerCalloutIsLeft").unwrap_or(true);
-            m.callout.callout_x = dict_real(dict, b"PdfViewerCalloutX").unwrap_or(0.0);
-            m.callout.callout_y1 = dict_real(dict, b"PdfViewerCalloutY1").unwrap_or(0.0);
-            m.callout.callout_y2 = dict_real(dict, b"PdfViewerCalloutY2").unwrap_or(0.0);
-            m.callout.callout_arm_length = dict_real(dict, b"PdfViewerCalloutArmLength").unwrap_or(8.0);
+            m.callout.callout_enabled = dict_bool(&doc, dict, b"PdfViewerCalloutEnabled").unwrap_or(false);
+            m.callout.callout_is_left = dict_bool(&doc, dict, b"PdfViewerCalloutIsLeft").unwrap_or(true);
+            m.callout.callout_x = dict_real(&doc, dict, b"PdfViewerCalloutX").unwrap_or(0.0);
+            m.callout.callout_y1 = dict_real(&doc, dict, b"PdfViewerCalloutY1").unwrap_or(0.0);
+            m.callout.callout_y2 = dict_real(&doc, dict, b"PdfViewerCalloutY2").unwrap_or(0.0);
+            m.callout.callout_arm_length = dict_real(&doc, dict, b"PdfViewerCalloutArmLength").unwrap_or(8.0);
             m.callout.callout_shape = dict_string(&doc, dict, b"PdfViewerCalloutShape").unwrap_or_default();
-            m.callout.callout_width = dict_real(dict, b"PdfViewerCalloutWidth").unwrap_or(40.0);
+            m.callout.callout_width = dict_real(&doc, dict, b"PdfViewerCalloutWidth").unwrap_or(40.0);
 
             if let Some(da) = dict_string(&doc, dict, b"DA") {
-                static DA_RE: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(r"/([^\s]+)\s+([\d.]+)\s+Tf\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+rg").unwrap()
-                });
-                if let Some(caps) = DA_RE.captures(&da) {
-                    if let Ok(sz) = caps[2].parse::<f64>() {
+                let (font, color_hex) = parse_da(&da);
+                if let Some((font_res_name, sz)) = font {
+                    if sz.is_finite() && sz > 0.0 {
                         m.font_size = sz;
                     }
-                    let font_res_name = &caps[1];
-                    m.font_family = resolve_loaded_font_family(font_res_name).to_owned();
+                    m.font_family = resolve_loaded_font_family(&font_res_name).to_owned();
                     m.is_bold = if m.font_family.eq_ignore_ascii_case("Arial Unicode MS") {
                         false
                     } else {
-                        is_bold_font_resource(&doc, dict, font_res_name)
+                        is_bold_font_resource(&doc, dict, &font_res_name)
                     };
-                    if let (Ok(r), Ok(g), Ok(b)) = (
-                        caps[3].parse::<f64>(),
-                        caps[4].parse::<f64>(),
-                        caps[5].parse::<f64>(),
-                    ) {
-                        m.font_color_hex = format!(
-                            "#{:02X}{:02X}{:02X}",
-                            (r.clamp(0.0, 1.0) * 255.0) as u8,
-                            (g.clamp(0.0, 1.0) * 255.0) as u8,
-                            (b.clamp(0.0, 1.0) * 255.0) as u8
-                        );
-                    }
+                }
+                if let Some(hex) = color_hex {
+                    m.font_color_hex = hex;
                 }
             }
 
@@ -178,22 +165,26 @@ pub fn save_free_text_annotations(
             a.set("PdfViewerAnnotationId", encode_pdf_string(&m.id));
             a.set("PdfViewerCalloutEnabled", Object::Boolean(m.callout.callout_enabled));
             a.set("PdfViewerCalloutIsLeft", Object::Boolean(m.callout.callout_is_left));
-            a.set("PdfViewerCalloutX", Object::Real(m.callout.callout_x));
-            a.set("PdfViewerCalloutY1", Object::Real(m.callout.callout_y1));
-            a.set("PdfViewerCalloutY2", Object::Real(m.callout.callout_y2));
-            a.set("PdfViewerCalloutArmLength", Object::Real(m.callout.callout_arm_length));
+            a.set("PdfViewerCalloutX", Object::Real(finite_or(m.callout.callout_x, 0.0)));
+            a.set("PdfViewerCalloutY1", Object::Real(finite_or(m.callout.callout_y1, 0.0)));
+            a.set("PdfViewerCalloutY2", Object::Real(finite_or(m.callout.callout_y2, 0.0)));
+            a.set("PdfViewerCalloutArmLength", Object::Real(finite_or(m.callout.callout_arm_length, 8.0)));
             a.set("PdfViewerCalloutShape", encode_pdf_string(&m.callout.callout_shape));
-            a.set("PdfViewerCalloutWidth", Object::Real(m.callout.callout_width));
+            a.set("PdfViewerCalloutWidth", Object::Real(finite_or(m.callout.callout_width, 40.0)));
             if m.id.starts_with("__domain_") {
                 a.set("PdfViewerDomainAnnotation", Object::Boolean(true));
             }
+            let rx = finite_or(m.pdf_x, 0.0);
+            let ry = finite_or(m.pdf_y, 0.0);
+            let rw = finite_or(m.width, 1.0).max(1.0);
+            let rh = finite_or(m.height, 1.0).max(1.0);
             a.set(
                 "Rect",
                 Object::Array(vec![
-                    Object::Real(m.pdf_x),
-                    Object::Real(m.pdf_y),
-                    Object::Real(m.pdf_x + m.width),
-                    Object::Real(m.pdf_y + m.height),
+                    Object::Real(rx),
+                    Object::Real(ry),
+                    Object::Real(rx + rw),
+                    Object::Real(ry + rh),
                 ]),
             );
             let (fr, fg, fb) = parse_color(&m.font_color_hex).unwrap_or((0, 0, 0));
@@ -266,8 +257,8 @@ pub fn save_free_text_annotations_flattened(
         let mut ops = String::new();
         for m in page_annots {
             let key = face_key_for(m);
-            let res_alias = format!("Acrf{key}");
             if let Some(info) = font_bundle.get(key) {
+                let res_alias = format!("Acrf{}_{key}", info.subset_tag);
                 needed_keys.insert((res_alias.clone(), info.obj_id));
                 ops.push_str(&render_annotation_ops(m, m.pdf_x, m.pdf_y, Some((&res_alias, info))));
             } else {
@@ -306,6 +297,7 @@ pub fn save_free_text_annotations_flattened(
 }
 
 fn write_pdf_atomic(doc: &mut Document, dst: &Path) -> Result<(), String> {
+    doc.prune_objects();
     let full = if dst.is_absolute() {
         dst.to_path_buf()
     } else {
@@ -323,13 +315,25 @@ fn write_pdf_atomic(doc: &mut Document, dst: &Path) -> Result<(), String> {
         full.file_name().unwrap_or_default().to_string_lossy(),
         uuid::Uuid::new_v4().simple()
     ));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes)
-        .map_err(|e| format!("序列化 PDF 失败：{e}"))?;
-    if bytes.is_empty() {
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp).map_err(|e| format!("创建临时 PDF 失败：{e}"))?;
+        let mut writer = BufWriter::new(file);
+        doc.save_to(&mut writer)
+            .map_err(|e| format!("序列化 PDF 失败：{e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("刷新临时 PDF 失败：{e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let written_len = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if written_len == 0 {
+        let _ = fs::remove_file(&tmp);
         return Err("保存 PDF 失败：输出内容为空。".to_owned());
     }
-    fs::write(&tmp, &bytes).map_err(|e| format!("写入临时 PDF 失败：{e}"))?;
     if let Err(err) = fs::rename(&tmp, &full) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("保存 PDF 失败：{err}"));
@@ -341,6 +345,7 @@ fn write_pdf_atomic(doc: &mut Document, dst: &Path) -> Result<(), String> {
 
 struct EmbeddedFont {
     obj_id: ObjectId,
+    subset_tag: String,
     char_to_gid: HashMap<char, u16>,
     char_widths: HashMap<char, f64>,
 }
@@ -416,14 +421,60 @@ fn build_font_bundle(
     Ok(bundle)
 }
 
+fn subset_tag_for(base_name: &str, chars: &BTreeSet<char>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in base_name.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &c in chars {
+        for b in (c as u32).to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let mut tag = String::with_capacity(6);
+    for _ in 0..6 {
+        tag.push((b'A' + (hash % 26) as u8) as char);
+        hash /= 26;
+    }
+    tag
+}
+
+fn compact_w_array(gid_widths: &BTreeMap<u16, i64>) -> Vec<Object> {
+    let mut w_arr = Vec::new();
+    let mut iter = gid_widths.iter();
+    let Some((&first_gid, &first_w)) = iter.next() else {
+        return w_arr;
+    };
+    let mut run_start = first_gid;
+    let mut run_prev = first_gid;
+    let mut run_widths = vec![Object::Integer(first_w)];
+    for (&gid, &w) in iter {
+        if gid == run_prev + 1 {
+            run_widths.push(Object::Integer(w));
+            run_prev = gid;
+        } else {
+            w_arr.push(Object::Integer(i64::from(run_start)));
+            w_arr.push(Object::Array(std::mem::take(&mut run_widths)));
+            run_start = gid;
+            run_prev = gid;
+            run_widths.push(Object::Integer(w));
+        }
+    }
+    w_arr.push(Object::Integer(i64::from(run_start)));
+    w_arr.push(Object::Array(run_widths));
+    w_arr
+}
+
 fn embed_subset_type0_font(
     doc: &mut Document,
     base_name: &str,
-    _face_enum: FontFace,
+    face_enum: FontFace,
     raw: &'static [u8],
     chars: &BTreeSet<char>,
 ) -> Result<EmbeddedFont, String> {
-    let parsed = Face::parse(raw, 0).map_err(|e| format!("解析字体 {base_name} 失败：{e}"))?;
+    let parsed = font_face(face_enum).ok_or_else(|| format!("解析字体 {base_name} 失败"))?;
     let units_per_em = parsed.units_per_em();
     let scale = 1000.0 / f64::from(units_per_em.max(1));
 
@@ -478,7 +529,7 @@ fn embed_subset_type0_font(
     let ff_id = doc.add_object(Object::Stream(compress_stream(ff_dict, &sub_bytes)));
 
     // 2. FontDescriptor
-    let subset_tag = "ACRFAA";
+    let subset_tag = subset_tag_for(base_name, chars);
     let ps_name = format!("{subset_tag}+{base_name}");
     let mut fd = Dictionary::new();
     fd.set("Type", Object::Name(b"FontDescriptor".to_vec()));
@@ -493,12 +544,8 @@ fn embed_subset_type0_font(
     fd.set("FontFile2", Object::Reference(ff_id));
     let fd_id = doc.add_object(Object::Dictionary(fd));
 
-    // 3. /W widths array
-    let mut w_arr = Vec::new();
-    for (gid, width) in &gid_widths {
-        w_arr.push(Object::Integer(i64::from(*gid)));
-        w_arr.push(Object::Array(vec![Object::Integer(*width)]));
-    }
+    // 3. /W widths array (compacted contiguous ranges)
+    let w_arr = compact_w_array(&gid_widths);
 
     // 4. CIDFontType2
     let mut sys_info = Dictionary::new();
@@ -533,6 +580,7 @@ fn embed_subset_type0_font(
 
     Ok(EmbeddedFont {
         obj_id,
+        subset_tag,
         char_to_gid,
         char_widths,
     })
@@ -666,11 +714,10 @@ fn render_annotation_ops(
                 fmt_num(f64::from(fg) / 255.0),
                 fmt_num(f64::from(fb) / 255.0)
             ));
-            for (idx, line) in lines.iter().enumerate() {
+            for (idx, (line, line_w)) in lines.iter().enumerate() {
                 if line.is_empty() {
                     continue;
                 }
-                let line_w = measure_text(line, font, font_size);
                 let tx = match m.horizontal_text_alignment {
                     Horizontal::Center => rx + (rw - line_w) * 0.5,
                     Horizontal::Right => rx + rw - line_w,
@@ -691,57 +738,55 @@ fn render_annotation_ops(
     s
 }
 
-fn measure_text(text: &str, font: &EmbeddedFont, font_size: f64) -> f64 {
-    text.chars().map(|c| font.char_width_em(c) * font_size).sum()
-}
-
-fn wrap_text(text: &str, font: &EmbeddedFont, font_size: f64, max_width: f64) -> Vec<String> {
-    let mut lines = Vec::new();
+fn wrap_text(text: &str, font: &EmbeddedFont, font_size: f64, max_width: f64) -> Vec<(String, f64)> {
+    let mut lines: Vec<(String, f64)> = Vec::new();
     if text.is_empty() {
         return lines;
     }
+    let space_w = font.char_width_em(' ') * font_size;
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     for para in normalized.split('\n') {
         if para.is_empty() {
-            lines.push(String::new());
+            lines.push((String::new(), 0.0));
             continue;
         }
         let mut cur = String::new();
+        let mut cur_w = 0.0_f64;
         for word in para.split_whitespace() {
-            let candidate = if cur.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{cur} {word}")
-            };
-            if measure_text(&candidate, font, font_size) <= max_width {
-                cur = candidate;
+            let word_w: f64 = word.chars().map(|c| font.char_width_em(c) * font_size).sum();
+            let needed = if cur.is_empty() { word_w } else { cur_w + space_w + word_w };
+            if needed <= max_width {
+                if !cur.is_empty() {
+                    cur.push(' ');
+                    cur_w += space_w;
+                }
+                cur.push_str(word);
+                cur_w += word_w;
                 continue;
             }
             if !cur.is_empty() {
-                lines.push(std::mem::take(&mut cur));
+                lines.push((std::mem::take(&mut cur), cur_w));
+                cur_w = 0.0;
             }
-            let chars: Vec<char> = word.chars().collect();
-            let mut idx = 0usize;
-            while idx < chars.len() {
-                let mut end = idx + 1;
-                while end < chars.len() {
-                    let s: String = chars[idx..=end].iter().collect();
-                    if measure_text(&s, font, font_size) <= max_width {
-                        end += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let piece: String = chars[idx..end].iter().collect();
-                if end == chars.len() {
-                    cur = piece;
+            // Single-pass break for long words / CJK text without spaces.
+            let mut seg_start = 0usize;
+            let mut seg_w = 0.0_f64;
+            for (byte_idx, ch) in word.char_indices() {
+                let cw = font.char_width_em(ch) * font_size;
+                if byte_idx > seg_start && seg_w + cw > max_width {
+                    lines.push((word[seg_start..byte_idx].to_owned(), seg_w));
+                    seg_start = byte_idx;
+                    seg_w = cw;
                 } else {
-                    lines.push(piece);
+                    seg_w += cw;
                 }
-                idx = end;
+            }
+            if seg_start < word.len() {
+                cur.push_str(&word[seg_start..]);
+                cur_w = seg_w;
             }
         }
-        lines.push(cur);
+        lines.push((cur, cur_w));
     }
     lines
 }
@@ -751,10 +796,10 @@ fn create_callout_companion(doc: &mut Document, page_id: ObjectId, m: &Annotatio
     let mut pts = tail.clone();
     pts.push(start);
     pts.push(anchor);
-    let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - 1.0;
-    let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - 1.0;
-    let max_x = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) + 1.0;
-    let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) + 1.0;
+    let min_x = finite_or(pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - 1.0, 0.0);
+    let min_y = finite_or(pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - 1.0, 0.0);
+    let max_x = finite_or(pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) + 1.0, min_x + 1.0);
+    let max_y = finite_or(pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) + 1.0, min_y + 1.0);
 
     let ops = render_callout_ops(m, min_x, min_y);
     let mut ap_dict = Dictionary::new();
@@ -766,8 +811,8 @@ fn create_callout_companion(doc: &mut Document, page_id: ObjectId, m: &Annotatio
         Object::Array(vec![
             Object::Real(0.0),
             Object::Real(0.0),
-            Object::Real((max_x - min_x).max(1.0)),
-            Object::Real((max_y - min_y).max(1.0)),
+            Object::Real(finite_or(max_x - min_x, 1.0).max(1.0)),
+            Object::Real(finite_or(max_y - min_y, 1.0).max(1.0)),
         ]),
     );
     let ap_id = doc.add_object(Object::Stream(compress_stream(ap_dict, ops.as_bytes())));
@@ -797,8 +842,8 @@ fn create_callout_companion(doc: &mut Document, page_id: ObjectId, m: &Annotatio
     comp.set("BS", Object::Dictionary(bs));
     let mut verts = Vec::with_capacity(tail.len() * 2);
     for p in tail {
-        verts.push(Object::Real(p[0]));
-        verts.push(Object::Real(p[1]));
+        verts.push(Object::Real(finite_or(p[0], 0.0)));
+        verts.push(Object::Real(finite_or(p[1], 0.0)));
     }
     comp.set("Vertices", Object::Array(verts));
     comp.set("AP", Object::Dictionary(dict_with_n(ap_id)));
@@ -832,27 +877,37 @@ fn render_callout_ops(m: &Annotation, origin_x: f64, origin_y: f64) -> String {
 // ---- Low-level PDF Dictionary Helpers -------------------------------------
 
 fn strip_managed_annotations(doc: &mut Document, page_id: ObjectId) {
-    let ids: Vec<ObjectId> = doc
+    let should_strip_inline = |item: &Object| -> bool {
+        matches!(item, Object::Dictionary(d) if is_free_text(d) || is_callout_companion(d))
+    };
+    let (remove_refs, has_inline): (HashSet<ObjectId>, bool) = doc
         .get_dictionary(page_id)
         .ok()
         .and_then(|d| d.get(b"Annots").ok())
         .and_then(|o| doc.dereference(o).ok())
         .and_then(|(_, o)| o.as_array().ok())
         .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_reference().ok())
-                .filter(|&id| {
-                    doc.get_dictionary(id).ok().is_some_and(|d| {
-                        is_free_text(d) || is_callout_companion(d)
-                    })
-                })
-                .collect()
+            let mut refs = HashSet::new();
+            let mut inline = false;
+            for item in arr {
+                if let Ok(id) = item.as_reference() {
+                    if doc
+                        .get_dictionary(id)
+                        .ok()
+                        .is_some_and(|d| is_free_text(d) || is_callout_companion(d))
+                    {
+                        refs.insert(id);
+                    }
+                } else if should_strip_inline(item) {
+                    inline = true;
+                }
+            }
+            (refs, inline)
         })
         .unwrap_or_default();
-    if ids.is_empty() {
+    if remove_refs.is_empty() && !has_inline {
         return;
     }
-    let remove: HashSet<ObjectId> = ids.into_iter().collect();
     let annots_ref = doc
         .get_dictionary(page_id)
         .ok()
@@ -860,11 +915,23 @@ fn strip_managed_annotations(doc: &mut Document, page_id: ObjectId) {
         .and_then(|o| o.as_reference().ok());
     if let Some(arr_id) = annots_ref {
         if let Ok(Object::Array(arr)) = doc.get_object_mut(arr_id) {
-            arr.retain(|item| item.as_reference().ok().is_none_or(|id| !remove.contains(&id)));
+            arr.retain(|item| {
+                if let Ok(id) = item.as_reference() {
+                    !remove_refs.contains(&id)
+                } else {
+                    !should_strip_inline(item)
+                }
+            });
         }
     } else if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
         if let Ok(Object::Array(arr)) = page_dict.get_mut(b"Annots") {
-            arr.retain(|item| item.as_reference().ok().is_none_or(|id| !remove.contains(&id)));
+            arr.retain(|item| {
+                if let Ok(id) = item.as_reference() {
+                    !remove_refs.contains(&id)
+                } else {
+                    !should_strip_inline(item)
+                }
+            });
         }
     }
 }
@@ -904,27 +971,32 @@ fn ensure_page_fonts(doc: &mut Document, page_id: ObjectId, fonts: &BTreeSet<(St
     if fonts.is_empty() {
         return;
     }
-    let existing_res = doc
-        .get_dictionary(page_id)
-        .ok()
-        .and_then(|d| d.get(b"Resources").ok())
-        .cloned();
-    let mut res_dict = match existing_res {
-        Some(obj) => doc
-            .dereference(&obj)
-            .ok()
-            .and_then(|(_, o)| o.as_dict().ok())
-            .cloned()
-            .unwrap_or_default(),
-        None => Dictionary::new(),
-    };
-    let mut font_dict = res_dict
-        .get(b"Font")
-        .ok()
-        .and_then(|o| doc.dereference(o).ok())
-        .and_then(|(_, o)| o.as_dict().ok())
-        .cloned()
-        .unwrap_or_default();
+    let mut res_dict = Dictionary::new();
+    let mut font_dict = Dictionary::new();
+    if let Ok((page_res, ancestor_ids)) = doc.get_page_resources(page_id) {
+        let mut layers: Vec<Dictionary> = Vec::new();
+        for res_id in ancestor_ids.into_iter().rev() {
+            if let Ok(d) = doc.get_dictionary(res_id) {
+                layers.push(d.clone());
+            }
+        }
+        if let Some(d) = page_res {
+            layers.push(d.clone());
+        }
+        for layer in layers {
+            for (k, v) in layer.iter() {
+                if k == b"Font" {
+                    if let Ok((_, Object::Dictionary(fd))) = doc.dereference(v) {
+                        for (fk, fv) in fd.iter() {
+                            font_dict.set(fk.clone(), fv.clone());
+                        }
+                    }
+                } else {
+                    res_dict.set(k.clone(), v.clone());
+                }
+            }
+        }
+    }
     for (name, id) in fonts {
         font_dict.set(name.as_str(), Object::Reference(*id));
     }
@@ -967,29 +1039,82 @@ fn is_callout_companion(d: &Dictionary) -> bool {
         && d.has(b"PdfViewerCalloutOwner")
 }
 
-fn dict_bool(d: &Dictionary, key: &[u8]) -> Option<bool> {
-    d.get(key).ok()?.as_bool().ok()
+#[inline]
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
 }
 
-fn dict_real(d: &Dictionary, key: &[u8]) -> Option<f64> {
-    match d.get(key).ok()? {
+fn parse_da(da: &str) -> (Option<(String, f64)>, Option<String>) {
+    static FONT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"/([^\s/<>()\[\]]+)\s+([-+]?\d*\.?\d+)\s+Tf").unwrap()
+    });
+    static RGB_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+rg").unwrap()
+    });
+    static GRAY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([-+]?\d*\.?\d+)\s+g\b").unwrap()
+    });
+
+    let font = FONT_RE.captures(da).and_then(|caps| {
+        let name = caps[1].to_owned();
+        let sz = caps[2].parse::<f64>().ok()?;
+        Some((name, sz))
+    });
+    let to_byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let color = if let Some(caps) = RGB_RE.captures(da) {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            caps[1].parse::<f64>(),
+            caps[2].parse::<f64>(),
+            caps[3].parse::<f64>(),
+        ) {
+            Some(format!("#{:02X}{:02X}{:02X}", to_byte(r), to_byte(g), to_byte(b)))
+        } else {
+            None
+        }
+    } else if let Some(caps) = GRAY_RE.captures(da) {
+        caps[1].parse::<f64>().ok().map(|v| {
+            let b = to_byte(v);
+            format!("#{b:02X}{b:02X}{b:02X}")
+        })
+    } else {
+        None
+    };
+    (font, color)
+}
+
+fn dict_bool(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<bool> {
+    let obj = d.get(key).ok()?;
+    let (_, resolved) = doc.dereference(obj).ok()?;
+    resolved.as_bool().ok()
+}
+
+fn obj_real(doc: &Document, obj: &Object) -> Option<f64> {
+    let (_, resolved) = doc.dereference(obj).ok()?;
+    match resolved {
         Object::Real(v) => Some(f64::from(*v)),
         Object::Integer(v) => Some(*v as f64),
         _ => None,
     }
 }
 
-fn dict_rect(d: &Dictionary, key: &[u8]) -> Option<(f64, f64, f64, f64)> {
-    let arr = d.get(key).ok()?.as_array().ok()?;
+fn dict_real(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<f64> {
+    let obj = d.get(key).ok()?;
+    obj_real(doc, obj)
+}
+
+fn dict_rect(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<(f64, f64, f64, f64)> {
+    let obj = d.get(key).ok()?;
+    let (_, resolved) = doc.dereference(obj).ok()?;
+    let arr = resolved.as_array().ok()?;
     if arr.len() < 4 {
         return None;
     }
-    let num = |o: &Object| match o {
-        Object::Real(v) => Some(f64::from(*v)),
-        Object::Integer(v) => Some(*v as f64),
-        _ => None,
-    };
-    Some((num(&arr[0])?, num(&arr[1])?, num(&arr[2])?, num(&arr[3])?))
+    Some((
+        obj_real(doc, &arr[0])?,
+        obj_real(doc, &arr[1])?,
+        obj_real(doc, &arr[2])?,
+        obj_real(doc, &arr[3])?,
+    ))
 }
 
 fn dict_string(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<String> {
@@ -999,6 +1124,51 @@ fn dict_string(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<String> {
         Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
         Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
+    }
+}
+
+fn decode_pdf_doc_encoding_byte(b: u8) -> char {
+    const TABLE_80_A0: [char; 33] = [
+        '\u{2022}', // 0x80 bullet
+        '\u{2020}', // 0x81 dagger
+        '\u{2021}', // 0x82 daggerdbl
+        '\u{2026}', // 0x83 ellipsis
+        '\u{2014}', // 0x84 emdash
+        '\u{2013}', // 0x85 endash
+        '\u{0192}', // 0x86 florin
+        '\u{2044}', // 0x87 fraction
+        '\u{2039}', // 0x88 guilsinglleft
+        '\u{203A}', // 0x89 guilsinglright
+        '\u{2212}', // 0x8A minus
+        '\u{2030}', // 0x8B perthousand
+        '\u{201E}', // 0x8C quotedblbase
+        '\u{201C}', // 0x8D quotedblleft
+        '\u{201D}', // 0x8E quotedblright
+        '\u{2018}', // 0x8F quoteleft
+        '\u{2019}', // 0x90 quoteright
+        '\u{201A}', // 0x91 quotesinglbase
+        '\u{2122}', // 0x92 trademark
+        '\u{FB01}', // 0x93 fi
+        '\u{FB02}', // 0x94 fl
+        '\u{0141}', // 0x95 Lslash
+        '\u{0152}', // 0x96 OE
+        '\u{0160}', // 0x97 Scaron
+        '\u{0178}', // 0x98 Ydieresis
+        '\u{017D}', // 0x99 Zcaron
+        '\u{0131}', // 0x9A dotlessi
+        '\u{0142}', // 0x9B lslash
+        '\u{0153}', // 0x9C oe
+        '\u{0161}', // 0x9D scaron
+        '\u{017E}', // 0x9E zcaron
+        '\u{FFFD}', // 0x9F undefined
+        '\u{20AC}', // 0xA0 Euro
+    ];
+    if (0x80..=0xA0).contains(&b) {
+        TABLE_80_A0[(b - 0x80) as usize]
+    } else if b == 0xAD {
+        '\u{00AD}'
+    } else {
+        b as char
     }
 }
 
@@ -1014,7 +1184,7 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
     } else if let Ok(s) = std::str::from_utf8(bytes) {
         s.to_owned()
     } else {
-        bytes.iter().map(|&b| b as char).collect()
+        bytes.iter().copied().map(decode_pdf_doc_encoding_byte).collect()
     }
 }
 
@@ -1037,14 +1207,9 @@ fn try_read_pdf_color(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<Stri
     if arr.len() < 3 {
         return None;
     }
-    let num = |o: &Object| match o {
-        Object::Real(v) => Some(f64::from(*v)),
-        Object::Integer(v) => Some(*v as f64),
-        _ => None,
-    };
-    let r = (num(&arr[0])?.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (num(&arr[1])?.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (num(&arr[2])?.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let r = (obj_real(doc, &arr[0])?.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (obj_real(doc, &arr[1])?.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (obj_real(doc, &arr[2])?.clamp(0.0, 1.0) * 255.0).round() as u8;
     Some(format!("#FF{r:02X}{g:02X}{b:02X}"))
 }
 
@@ -1189,6 +1354,9 @@ fn create_rich_text(m: &Annotation) -> String {
 fn parse_color(value: &str) -> Option<(u8, u8, u8)> {
     let t = value.trim();
     if let Some(hex) = t.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let d = |i| u8::from_str_radix(&hex[i..=i], 16).ok().map(|v| v * 17);
@@ -1235,5 +1403,163 @@ fn fmt_num(v: f64) -> String {
         "0".to_owned()
     } else {
         s.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_color_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_color("#红"), None);
+        assert_eq!(parse_color("#😀"), None);
+        assert_eq!(parse_color("#红色"), None);
+        assert_eq!(parse_color("#FF8000"), Some((255, 128, 0)));
+        assert_eq!(parse_color("#f08"), Some((255, 0, 136)));
+        assert_eq!(parse_color("#80112233"), Some((0x11, 0x22, 0x33)));
+    }
+
+    #[test]
+    fn wrap_text_single_pass_handles_ascii_and_cjk() {
+        let mut widths = HashMap::new();
+        widths.insert(' ', 0.25);
+        for c in "hello".chars() {
+            widths.insert(c, 0.5);
+        }
+        let font = EmbeddedFont {
+            obj_id: (1, 0),
+            subset_tag: "AAAAAA".to_owned(),
+            char_to_gid: HashMap::new(),
+            char_widths: widths,
+        };
+        let lines = wrap_text("hello hello", &font, 10.0, 30.0);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].0, "hello");
+        assert!((lines[0].1 - 25.0).abs() < 1e-6);
+        assert_eq!(lines[1].0, "hello");
+
+        let cjk = wrap_text("受试者编号", &font, 10.0, 22.0);
+        assert_eq!(cjk.len(), 3);
+        assert_eq!(cjk[0].0, "受试");
+        assert_eq!(cjk[1].0, "者编");
+        assert_eq!(cjk[2].0, "号");
+        assert!((cjk[0].1 - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ensure_page_fonts_preserves_inherited_resources() {
+        let mut doc = Document::with_version("1.5");
+        let inherited_font_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let mut inherited_fonts = Dictionary::new();
+        inherited_fonts.set("F1", Object::Reference(inherited_font_id));
+        let mut inherited_res = Dictionary::new();
+        inherited_res.set("Font", Object::Dictionary(inherited_fonts));
+        inherited_res.set("XObject", Object::Dictionary(Dictionary::new()));
+        let inherited_res_id = doc.add_object(Object::Dictionary(inherited_res));
+
+        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Page".to_vec())),
+        ])));
+        let pages_id = doc.add_object(Object::Dictionary(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+            ("Resources", Object::Reference(inherited_res_id)),
+        ])));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Parent", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ])));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let new_font_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let mut add = BTreeSet::new();
+        add.insert(("AcrfTEST_Arial".to_owned(), new_font_id));
+        ensure_page_fonts(&mut doc, page_id, &add);
+
+        let page_res = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(page_res.get(b"XObject").is_ok());
+        let font_dict = doc
+            .dereference(page_res.get(b"Font").unwrap())
+            .unwrap()
+            .1
+            .as_dict()
+            .unwrap();
+        assert!(font_dict.get(b"F1").is_ok());
+        assert!(font_dict.get(b"AcrfTEST_Arial").is_ok());
+    }
+
+    #[test]
+    fn compact_w_array_groups_contiguous_gids() {
+        let mut map = BTreeMap::new();
+        map.insert(1, 500);
+        map.insert(2, 600);
+        map.insert(5, 700);
+        let arr = compact_w_array(&map);
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0], Object::Integer(1));
+        assert_eq!(
+            arr[1],
+            Object::Array(vec![Object::Integer(500), Object::Integer(600)])
+        );
+        assert_eq!(arr[2], Object::Integer(5));
+        assert_eq!(arr[3], Object::Array(vec![Object::Integer(700)]));
+    }
+
+    #[test]
+    fn parse_da_handles_reordered_ops_grayscale_and_rounding() {
+        let (font, color) = parse_da("0.5 0.5019608 1 rg /Arial 12 Tf");
+        assert_eq!(font, Some(("Arial".to_owned(), 12.0)));
+        assert_eq!(color.as_deref(), Some("#8080FF"));
+
+        let (font, color) = parse_da("0.5 g /ArialBold 10 Tf");
+        assert_eq!(font, Some(("ArialBold".to_owned(), 10.0)));
+        assert_eq!(color.as_deref(), Some("#808080"));
+    }
+
+    #[test]
+    fn decode_pdf_string_supports_pdf_doc_encoding() {
+        let decoded = decode_pdf_string(&[0x80, b' ', 0x84, b' ', 0x8D, b'A', 0x8E, b' ', 0xA0]);
+        assert_eq!(decoded, "\u{2022} \u{2014} \u{201C}A\u{201D} \u{20AC}");
+    }
+
+    #[test]
+    fn dict_helpers_resolve_indirect_references() {
+        let mut doc = Document::with_version("1.5");
+        let b_id = doc.add_object(Object::Boolean(true));
+        let r_id = doc.add_object(Object::Real(12.5));
+        let x2_id = doc.add_object(Object::Integer(110));
+        let rect_id = doc.add_object(Object::Array(vec![
+            Object::Real(10.0),
+            Object::Real(20.0),
+            Object::Reference(x2_id),
+            Object::Real(60.0),
+        ]));
+        let mut d = Dictionary::new();
+        d.set("Flag", Object::Reference(b_id));
+        d.set("Num", Object::Reference(r_id));
+        d.set("Rect", Object::Reference(rect_id));
+
+        assert_eq!(dict_bool(&doc, &d, b"Flag"), Some(true));
+        assert_eq!(dict_real(&doc, &d, b"Num"), Some(12.5));
+        assert_eq!(dict_rect(&doc, &d, b"Rect"), Some((10.0, 20.0, 110.0, 60.0)));
+    }
+
+    #[test]
+    fn finite_or_sanitizes_nan_and_inf() {
+        assert_eq!(finite_or(f64::NAN, 1.0), 1.0);
+        assert_eq!(finite_or(f64::INFINITY, 2.0), 2.0);
+        assert_eq!(finite_or(f64::NEG_INFINITY, 3.0), 3.0);
+        assert_eq!(finite_or(4.5, 0.0), 4.5);
     }
 }

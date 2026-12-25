@@ -9,6 +9,7 @@ mod datagrid;
 mod dock;
 mod engine;
 mod model;
+mod settings;
 mod ui;
 
 fn build_theme_pair() -> (UiTheme, UiTheme) {

@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "无法在 Cargo.toml 中读取 version 字段。"
+          }
+          $cargoVersion = $Matches[1]
+          # 允许 tag 使用两段式版本号（如 v0.53 对应 Cargo.toml 的 0.53.0）
+          $normalizedTag = $tagVersion
+          if ($normalizedTag -match '^\d+\.\d+$') { $normalizedTag = "$normalizedTag.0" }
+          if ($cargoVersion -ne $tagVersion -and $cargoVersion -ne $normalizedTag) {
+            throw "Cargo.toml 版本号 ($cargoVersion) 与 Git Tag 版本号 ($tagVersion) 不一致！"
+          }
+          Write-Host "Version check passed: $cargoVersion"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Windows release archive and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = "dist/aCRF-Annotation-Tool"
+          $zipPath = "dist/aCRF-Annotation-Tool-win-x64.zip"
+          $sumPath = "dist/SHA256SUMS.txt"
+
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+
+          Copy-Item "target/release/acrf-annotation-tool-gpui.exe" -Destination $stageRoot
+          Copy-Item -Recurse "resources" -Destination "$stageRoot/resources"
+
+          Compress-Archive -Path $stageRoot -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  aCRF-Annotation-Tool-win-x64.zip" | Set-Content -Path $sumPath -Encoding ASCII
+          Write-Host "Packaged $zipPath (sha256: $hash)"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/aCRF-Annotation-Tool-win-x64.zip
+            dist/SHA256SUMS.txt

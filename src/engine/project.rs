@@ -22,7 +22,7 @@ pub fn default_project_data_dir() -> Result<PathBuf, String> {
 }
 
 pub fn project_db_path() -> Result<PathBuf, String> {
-    let dir = match crate::dock::load_project_data_dir() {
+    let dir = match crate::settings::load_project_data_dir() {
         Some(custom) => custom,
         None => default_project_data_dir()?,
     };
@@ -194,6 +194,12 @@ impl ProjectStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS project_pdfs (
+                project_id TEXT PRIMARY KEY,
+                pdf_data BLOB NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS project_rows (
                 project_id TEXT NOT NULL,
                 row_order INTEGER NOT NULL,
@@ -226,6 +232,31 @@ impl ProjectStore {
             ",
         )
         .map_err(|e| format!("初始化项目数据库表失败：{e}"))?;
+
+        let mut conn = conn;
+        let has_legacy_pdf: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE pdf_data IS NOT NULL)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        if has_legacy_pdf {
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("开启 PDF 存储迁移事务失败：{e}"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO project_pdfs (project_id, pdf_data)
+                 SELECT id, pdf_data FROM projects WHERE pdf_data IS NOT NULL",
+                [],
+            )
+            .map_err(|e| format!("迁移 PDF 数据到独立表失败：{e}"))?;
+            tx.execute("UPDATE projects SET pdf_data = NULL WHERE pdf_data IS NOT NULL", [])
+                .map_err(|e| format!("清理旧表内联 PDF 数据失败：{e}"))?;
+            tx.commit()
+                .map_err(|e| format!("提交 PDF 存储迁移事务失败：{e}"))?;
+        }
 
         Ok(Self {
             conn,
@@ -306,12 +337,11 @@ impl ProjectStore {
             "INSERT INTO projects (
                 id, name, pdf_name, pdf_data, pdf_size, spec_name,
                 database_index, by_form, chinese, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 name,
                 pdf_name,
-                pdf_data,
                 pdf_size,
                 spec_name,
                 database_index as i64,
@@ -323,6 +353,15 @@ impl ProjectStore {
         )
         .map_err(|e| format!("创建项目失败：{e}"))?;
 
+        if let Some(bytes) = pdf_data.as_deref() {
+            tx.execute(
+                "INSERT INTO project_pdfs (project_id, pdf_data) VALUES (?1, ?2)
+                 ON CONFLICT(project_id) DO UPDATE SET pdf_data = excluded.pdf_data",
+                params![id, bytes],
+            )
+            .map_err(|e| format!("保存项目 PDF 失败：{e}"))?;
+        }
+
         insert_rows(&tx, &id, &rows)?;
         tx.commit().map_err(|e| format!("提交创建项目事务失败：{e}"))?;
         self.get_summary(&id)
@@ -333,7 +372,10 @@ impl ProjectStore {
         let pdf_data: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT pdf_data FROM projects WHERE id = ?1",
+                "SELECT COALESCE(
+                    (SELECT pdf_data FROM project_pdfs WHERE project_id = ?1),
+                    (SELECT pdf_data FROM projects WHERE id = ?1)
+                )",
                 params![id],
                 |row| row.get(0),
             )
@@ -427,18 +469,28 @@ impl ProjectStore {
         pdf_data: &[u8],
     ) -> Result<ProjectSummary, String> {
         let now = now_epoch_secs();
-        let changed = self
+        let tx = self
             .conn
+            .transaction()
+            .map_err(|e| format!("开启 PDF 更新事务失败：{e}"))?;
+        let changed = tx
             .execute(
                 "UPDATE projects
-                 SET pdf_name = ?2, pdf_data = ?3, pdf_size = ?4, updated_at = ?5
+                 SET pdf_name = ?2, pdf_data = NULL, pdf_size = ?3, updated_at = ?4
                  WHERE id = ?1",
-                params![id, pdf_name, pdf_data, pdf_data.len() as i64, now],
+                params![id, pdf_name, pdf_data.len() as i64, now],
             )
-            .map_err(|e| format!("更新项目 PDF 失败：{e}"))?;
+            .map_err(|e| format!("更新项目 PDF 信息失败：{e}"))?;
         if changed == 0 {
             return Err("项目不存在或已被删除。".into());
         }
+        tx.execute(
+            "INSERT INTO project_pdfs (project_id, pdf_data) VALUES (?1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET pdf_data = excluded.pdf_data",
+            params![id, pdf_data],
+        )
+        .map_err(|e| format!("更新项目 PDF 内容失败：{e}"))?;
+        tx.commit().map_err(|e| format!("提交 PDF 更新事务失败：{e}"))?;
         self.get_summary(id)
     }
 
@@ -837,5 +889,57 @@ mod tests {
         cleanup_db(&src_db);
         cleanup_db(&copied_db);
         let _ = fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn migrates_legacy_inline_pdf_data_to_project_pdfs_table() {
+        let db = temp_db();
+        let pdf_bytes = b"%PDF-1.7 legacy inline blob".to_vec();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    pdf_name TEXT,
+                    pdf_data BLOB,
+                    pdf_size INTEGER NOT NULL DEFAULT 0,
+                    spec_name TEXT,
+                    database_index INTEGER NOT NULL DEFAULT 0,
+                    by_form INTEGER NOT NULL DEFAULT 0,
+                    chinese INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects (
+                    id, name, pdf_name, pdf_data, pdf_size, created_at, updated_at
+                ) VALUES ('legacy-1', 'Legacy Study', 'old.pdf', ?1, ?2, 1, 1)",
+                params![pdf_bytes, pdf_bytes.len() as i64],
+            )
+            .unwrap();
+        }
+
+        let mut store = ProjectStore::open_at(&db).unwrap();
+        let inline_after: Option<Vec<u8>> = store
+            .conn
+            .query_row("SELECT pdf_data FROM projects WHERE id = 'legacy-1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(inline_after.is_none(), "legacy inline blob must be cleared after migration");
+
+        let loaded = store.load_project("legacy-1").unwrap();
+        assert_eq!(loaded.pdf_data.as_deref(), Some(pdf_bytes.as_slice()));
+
+        store
+            .update_project_spec("legacy-1", Some("spec.xlsx"), &sample_rows(), 0, false, false)
+            .unwrap();
+        let reloaded = store.load_project("legacy-1").unwrap();
+        assert_eq!(reloaded.pdf_data.as_deref(), Some(pdf_bytes.as_slice()));
+        assert_eq!(reloaded.rows.len(), 2);
+
+        drop(store);
+        cleanup_db(&db);
     }
 }

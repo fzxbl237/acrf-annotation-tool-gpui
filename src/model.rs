@@ -27,6 +27,9 @@ impl Page {
         let [b, d] = std::array::from_fn(|i| self.bottom[i] - self.origin[i]);
         let (x, y) = (x - self.origin[0], y - self.origin[1]);
         let det = a * d - b * c;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return [0.0, 0.0];
+        }
         [(x * d - y * b) * self.width / det, (y * a - x * c) * self.height / det]
     }
 
@@ -226,22 +229,14 @@ pub fn normalize_loaded_font(a: &mut Annotation, chinese: bool) {
 }
 
 pub fn text_width(text: &str, font_size: f64, chinese: bool, bold: bool) -> f64 {
-    use crate::engine::resources::{FontFace, font_bytes};
-    static REGULAR: LazyLock<Option<ttf_parser::Face<'static>>> = LazyLock::new(|| {
-        font_bytes(FontFace::Regular).and_then(|b| ttf_parser::Face::parse(b, 0).ok())
-    });
-    static BOLD: LazyLock<Option<ttf_parser::Face<'static>>> = LazyLock::new(|| {
-        font_bytes(FontFace::Bold).and_then(|b| ttf_parser::Face::parse(b, 0).ok())
-    });
-    static UNICODE: LazyLock<Option<ttf_parser::Face<'static>>> = LazyLock::new(|| {
-        font_bytes(FontFace::Unicode).and_then(|b| ttf_parser::Face::parse(b, 0).ok())
-    });
+    use crate::engine::resources::{FontFace, font_face};
+    let unicode = font_face(FontFace::Unicode);
     let font = if chinese {
-        UNICODE.as_ref()
+        unicode
     } else if bold {
-        BOLD.as_ref()
+        font_face(FontFace::Bold)
     } else {
-        REGULAR.as_ref()
+        font_face(FontFace::Regular)
     };
     let advance = |c: char| {
         let units = |face: &ttf_parser::Face<'_>| {
@@ -251,7 +246,7 @@ pub fn text_width(text: &str, font_size: f64, chinese: bool, bold: bool) -> f64 
         };
         let fallback = if c.is_ascii() { 0.56 } else { 1.0 };
         font.and_then(units)
-            .or_else(|| UNICODE.as_ref().and_then(units))
+            .or_else(|| unicode.and_then(units))
             .unwrap_or(fallback)
             * font_size
     };

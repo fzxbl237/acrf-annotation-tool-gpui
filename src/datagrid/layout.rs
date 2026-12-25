@@ -5,7 +5,7 @@
 //! (left-pinned / scrollable / right-pinned). Drawing, hit-testing and editor
 //! placement all read from this snapshot.
 
-use super::{ColKind, Column, WidthSpec};
+use super::{Column, WidthSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
@@ -135,44 +135,63 @@ impl GridLayout {
 
     /// Column at viewport x. Pinned columns win over scrolling content.
     pub fn column_at(&self, x: f64, h_offset: f64, clamp: bool) -> Option<usize> {
-        if self.widths.is_empty() {
+        if self.widths.is_empty() || !x.is_finite() {
             return None;
         }
+        if !clamp && (x < 0. || x >= self.viewport_width) {
+            return None;
+        }
+        let target_x = if clamp {
+            x.clamp(0., (self.viewport_width - 1e-6).max(0.))
+        } else {
+            x
+        };
+        let band_left = self.left_width;
+        let band_right = (self.viewport_width - self.right_width).max(band_left);
         // Right pinned first.
         for col in self.right_start..self.widths.len() {
             let (left, width) = self.column_rect(col, h_offset);
-            if width > 0. && x >= left && x < left + width {
+            if width > 0. && target_x >= left && target_x < left + width {
                 return Some(col);
             }
         }
         // Left pinned.
         for col in 0..self.left_count {
             let (left, width) = self.column_rect(col, h_offset);
-            if width > 0. && x >= left && x < left + width {
+            if width > 0. && target_x >= left && target_x < left + width {
                 return Some(col);
             }
         }
-        // Scrollable region.
-        for col in self.left_count..self.right_start {
-            let (left, width) = self.column_rect(col, h_offset);
-            if width > 0. && x >= left && x < left + width {
-                return Some(col);
+        // Scrollable region (clipped to visible scroll band).
+        if target_x >= band_left && target_x < band_right {
+            for col in self.left_count..self.right_start {
+                let (left, width) = self.column_rect(col, h_offset);
+                if width > 0. && target_x >= left && target_x < left + width {
+                    return Some(col);
+                }
             }
         }
         if !clamp {
             return None;
         }
-        // Clamp to the nearest visible column.
+        // Clamp to the nearest visible column intersecting the viewport band.
         let mut best: Option<(f64, usize)> = None;
         for col in 0..self.widths.len() {
             let (left, width) = self.column_rect(col, h_offset);
             if width <= 0. {
                 continue;
             }
-            let dist = if x < left {
-                left - x
-            } else if x > left + width {
-                x - (left + width)
+            let (vis_l, vis_r) = match self.regions.get(col) {
+                Some(Region::Scrollable) => (left.max(band_left), (left + width).min(band_right)),
+                _ => (left.max(0.), (left + width).min(self.viewport_width)),
+            };
+            if vis_r <= vis_l {
+                continue;
+            }
+            let dist = if target_x < vis_l {
+                vis_l - target_x
+            } else if target_x > vis_r {
+                target_x - vis_r
             } else {
                 0.
             };
@@ -196,11 +215,15 @@ fn resolve_widths(columns: &[Column], viewport: f64) -> Vec<f64> {
         }
         match col.width {
             WidthSpec::Pixels(w) => {
-                let w = w.max(col.min_width);
+                let w = if w.is_finite() { w.max(col.min_width) } else { col.min_width };
                 widths[i] = w;
                 fixed += w;
             }
-            WidthSpec::Star(_) => stars.push(i),
+            WidthSpec::Star(w) if w.is_finite() && w > 0. => stars.push(i),
+            WidthSpec::Star(_) => {
+                widths[i] = col.min_width;
+                fixed += col.min_width;
+            }
         }
     }
     if stars.is_empty() {
@@ -212,47 +235,44 @@ fn resolve_widths(columns: &[Column], viewport: f64) -> Vec<f64> {
         let total: f64 = unresolved
             .iter()
             .map(|&i| match columns[i].width {
-                WidthSpec::Star(w) => w,
-                WidthSpec::Pixels(_) => 0.,
+                WidthSpec::Star(w) if w.is_finite() && w > 0. => w,
+                _ => 0.,
             })
             .sum();
+        let pass_remaining = remaining;
         let mut constrained = false;
-        let mut idx = unresolved.len();
-        while idx > 0 {
-            idx -= 1;
-            let col = unresolved[idx];
+        let mut clamped_sum = 0.;
+        let mut next_unresolved = Vec::with_capacity(unresolved.len());
+        for &col in &unresolved {
             let weight = match columns[col].width {
-                WidthSpec::Star(w) => w,
-                WidthSpec::Pixels(_) => 0.,
+                WidthSpec::Star(w) if w.is_finite() && w > 0. => w,
+                _ => 0.,
             };
-            let target = if total > 0. { remaining * weight / total } else { 0. };
+            let target = if total > 0. { pass_remaining * weight / total } else { 0. };
             let clamped = target.max(columns[col].min_width);
-            if (clamped - target).abs() < 0.01 {
-                continue;
+            if (clamped - target).abs() >= 0.01 {
+                widths[col] = clamped;
+                clamped_sum += clamped;
+                constrained = true;
+            } else {
+                next_unresolved.push(col);
             }
-            widths[col] = clamped;
-            remaining = (remaining - clamped).max(0.);
-            unresolved.remove(idx);
-            constrained = true;
         }
         if constrained {
+            remaining = (remaining - clamped_sum).max(0.);
+            unresolved = next_unresolved;
             continue;
         }
         for &col in &unresolved {
             let weight = match columns[col].width {
-                WidthSpec::Star(w) => w,
-                WidthSpec::Pixels(_) => 0.,
+                WidthSpec::Star(w) if w.is_finite() && w > 0. => w,
+                _ => 0.,
             };
-            widths[col] = if total > 0. { remaining * weight / total } else { 0. };
+            widths[col] = if total > 0. { pass_remaining * weight / total } else { 0. };
         }
         break;
     }
     widths
-}
-
-/// Kind of a column, duplicated here so layout tests do not depend on UI state.
-pub fn is_checkbox(column: &Column) -> bool {
-    matches!(column.kind, ColKind::Checkbox)
 }
 
 #[cfg(test)]
@@ -319,5 +339,32 @@ mod tests {
         let kind_x = layout.column_rect(ColKey::Kind.index(), 0.).0;
         let form_w = layout.widths[ColKey::Form.index()];
         assert!((kind_x - form_w).abs() < 0.01);
+    }
+
+    #[test]
+    fn resolve_widths_uses_pass_total_without_wasting_space() {
+        let mut cols = default_columns();
+        for c in &mut cols {
+            c.visible = false;
+        }
+        cols[ColKey::Text.index()].visible = true;
+        cols[ColKey::Text.index()].width = WidthSpec::Star(1.0);
+        cols[ColKey::Text.index()].min_width = 100.0;
+        cols[ColKey::Annotation.index()].visible = true;
+        cols[ColKey::Annotation.index()].width = WidthSpec::Star(1.0);
+        cols[ColKey::Annotation.index()].min_width = 250.0;
+
+        let widths = resolve_widths(&cols, 400.0);
+        assert!((widths[ColKey::Annotation.index()] - 250.0).abs() < 0.01);
+        assert!((widths[ColKey::Text.index()] - 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn column_at_respects_viewport_and_scroll_band() {
+        let columns = default_columns();
+        let layout = GridLayout::compute(&columns, 800.0);
+        assert_eq!(layout.column_at(-10.0, 200.0, false), None);
+        assert_eq!(layout.column_at(850.0, 200.0, false), None);
+        assert_eq!(layout.column_at(-10.0, 200.0, true), Some(ColKey::Form.index()));
     }
 }

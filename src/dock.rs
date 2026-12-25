@@ -1,16 +1,13 @@
 //! Two-pane dock modeled on the Avalonia `Controls/Dock/Dock.cs` control.
 //!
 //! Holds the persisted layout state (layout mode, dock side, split ratios,
-//! pane visibility and floating bounds), the geometry helpers used by the
-//! renderer and the `settings.json` persistence compatible with the Avalonia
-//! application (`PanelDock` / `PdfDock` entries).
+//! pane visibility and floating bounds) and the geometry helpers used by the
+//! renderer. Persistence lives in [`crate::settings`].
 
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
-use std::{fs, path::PathBuf};
 
 pub const SPLITTER: f64 = 8.0;
-pub const HEADER_HEIGHT: f64 = 44.0;
 pub const MIN_HORIZONTAL: f64 = 240.0;
 pub const MIN_VERTICAL: f64 = 160.0;
 pub const FLOATING_MIN_WIDTH: f64 = 280.0;
@@ -210,9 +207,14 @@ impl DockState {
         let object = value.as_object()?;
         let layout = enum_field(object, "Layout", DockLayout::from_code, DockLayout::from_name)?;
         let last_docked = enum_field(object, "LastDocked", DockLayout::from_code, DockLayout::from_name)?;
-        let side = enum_field(object, "Side", DockSide::from_code, DockSide::from_name)?;
+        let mut side = enum_field(object, "Side", DockSide::from_code, DockSide::from_name)?;
         if last_docked == DockLayout::Floating {
             return None;
+        }
+        if layout == DockLayout::LeftRight && !side.horizontal() {
+            side = DockSide::Right;
+        } else if layout == DockLayout::TopBottom && side.horizontal() {
+            side = DockSide::Bottom;
         }
         let ratio = |key: &str| {
             object
@@ -222,14 +224,21 @@ impl DockState {
                 .map(|v| v.clamp(RATIO_MIN, RATIO_MAX))
                 .unwrap_or(0.5)
         };
-        let size = |key: &str, default: f64| {
+        let size = |key: &str, default: f64, min: f64| {
+            object
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.max(min))
+                .unwrap_or(default)
+        };
+        let coord = |key: &str| {
             object
                 .get(key)
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite())
-                .unwrap_or(default)
+                .map(|v| v as i32)
         };
-        let coord = |key: &str| object.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v as i32);
         Some(Self {
             layout,
             last_docked,
@@ -239,8 +248,8 @@ impl DockState {
             pane_open: object.get("IsPaneOpen").and_then(Value::as_bool).unwrap_or(true),
             floating_x: coord("FloatingX"),
             floating_y: coord("FloatingY"),
-            floating_width: size("FloatingWidth", FLOATING_DEFAULT_WIDTH),
-            floating_height: size("FloatingHeight", FLOATING_DEFAULT_HEIGHT),
+            floating_width: size("FloatingWidth", FLOATING_DEFAULT_WIDTH, FLOATING_MIN_WIDTH),
+            floating_height: size("FloatingHeight", FLOATING_DEFAULT_HEIGHT, FLOATING_MIN_HEIGHT),
             floating_maximized: object.get("FloatingMaximized").and_then(Value::as_bool).unwrap_or(false),
         })
     }
@@ -387,22 +396,19 @@ pub fn indicator_rect(area: Rect, side: DockSide) -> Rect {
 }
 
 /// Preview rect shown on the host dock while dragging a pane over `side`.
-pub fn preview_rect(area: Rect, host: &DockState, side: DockSide) -> Rect {
+/// `is_main` selects the main-content share (PDF dock) vs the side-pane share (Panel dock).
+pub fn preview_rect(area: Rect, host: &DockState, side: DockSide, is_main: bool) -> Rect {
+    let h_share = if is_main { host.horizontal_ratio } else { 1. - host.horizontal_ratio };
+    let v_share = if is_main { host.vertical_ratio } else { 1. - host.vertical_ratio };
     match side {
-        DockSide::Left => {
-            let w = area.w * (1. - host.horizontal_ratio);
-            Rect::new(area.x, area.y, w, area.h)
-        }
+        DockSide::Left => Rect::new(area.x, area.y, area.w * h_share, area.h),
         DockSide::Right => {
-            let w = area.w * (1. - host.horizontal_ratio);
+            let w = area.w * h_share;
             Rect::new(area.x + area.w - w, area.y, w, area.h)
         }
-        DockSide::Top => {
-            let h = area.h * (1. - host.vertical_ratio);
-            Rect::new(area.x, area.y, area.w, h)
-        }
+        DockSide::Top => Rect::new(area.x, area.y, area.w, area.h * v_share),
         DockSide::Bottom => {
-            let h = area.h * (1. - host.vertical_ratio);
+            let h = area.h * v_share;
             Rect::new(area.x, area.y + area.h - h, area.w, h)
         }
     }
@@ -414,160 +420,6 @@ pub fn floating_visible(displays: &[Rect], x: i32, y: i32) -> bool {
     let point_x = f64::from(x) + 80.;
     let point_y = f64::from(y) + 20.;
     displays.iter().any(|display| display.contains(point_x, point_y))
-}
-
-pub fn settings_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join("AcrfAnnotationTool").join("settings.json"))
-}
-
-pub fn parse_settings(json: &str) -> (Option<DockState>, Option<DockState>) {
-    let Ok(value) = serde_json::from_str::<Value>(json) else {
-        return (None, None);
-    };
-    let Some(object) = value.as_object() else {
-        return (None, None);
-    };
-    let panel = object.get("PanelDock").and_then(DockState::from_value);
-    let pdf = object.get("PdfDock").and_then(DockState::from_value);
-    (panel, pdf)
-}
-
-/// Merge `PanelDock` / `PdfDock` into an existing `settings.json` document,
-/// keeping every unrelated key written by the Avalonia application.
-pub fn merge_settings(existing: Option<&str>, panel: &DockState, pdf: &DockState) -> String {
-    let mut root = existing
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default();
-    root.insert("PanelDock".into(), panel.to_value());
-    root.insert("PdfDock".into(), pdf.to_value());
-    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".into())
-}
-
-pub fn load_saved() -> (Option<DockState>, Option<DockState>) {
-    let Some(path) = settings_path() else {
-        return (None, None);
-    };
-    match fs::read_to_string(path) {
-        Ok(text) => parse_settings(&text),
-        Err(_) => (None, None),
-    }
-}
-
-pub fn save_saved(panel: &DockState, pdf: &DockState) -> Result<(), String> {
-    let Some(path) = settings_path() else {
-        return Err("无法定位设置目录。".into());
-    };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).ok();
-    let text = merge_settings(existing.as_deref(), panel, pdf);
-    fs::write(&path, text).map_err(|e| e.to_string())
-}
-
-pub const DEFAULT_DOMAIN_OFFSET: i32 = 8;
-pub const MAX_DOMAIN_OFFSET: i32 = 1000;
-
-/// Reads `[horizontal, vertical]` Domain annotation offsets (DIPs at 100% zoom)
-/// from `settings.json`, falling back to the default 8px when missing or invalid.
-pub fn parse_domain_offsets(json: &str) -> [i32; 2] {
-    let value = serde_json::from_str::<Value>(json).ok();
-    let read = |key: &str| {
-        let number = value.as_ref()?.get(key)?.as_f64()?;
-        number
-            .is_finite()
-            .then(|| number.round().clamp(0., f64::from(MAX_DOMAIN_OFFSET)) as i32)
-    };
-    [
-        read("DomainAnnotationHorizontalOffset").unwrap_or(DEFAULT_DOMAIN_OFFSET),
-        read("DomainAnnotationVerticalOffset").unwrap_or(DEFAULT_DOMAIN_OFFSET),
-    ]
-}
-
-/// Merge the Domain offsets into an existing `settings.json` document, keeping
-/// every unrelated key written by the Avalonia application.
-pub fn merge_domain_offsets(existing: Option<&str>, offsets: [i32; 2]) -> String {
-    let mut root = existing
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default();
-    root.insert("DomainAnnotationHorizontalOffset".into(), Value::from(offsets[0].clamp(0, MAX_DOMAIN_OFFSET)));
-    root.insert("DomainAnnotationVerticalOffset".into(), Value::from(offsets[1].clamp(0, MAX_DOMAIN_OFFSET)));
-    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".into())
-}
-
-pub fn load_domain_offsets() -> [i32; 2] {
-    settings_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map_or([DEFAULT_DOMAIN_OFFSET; 2], |text| parse_domain_offsets(&text))
-}
-
-pub fn save_domain_offsets(offsets: [i32; 2]) -> Result<(), String> {
-    let Some(path) = settings_path() else {
-        return Err("无法定位设置目录。".into());
-    };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).ok();
-    let text = merge_domain_offsets(existing.as_deref(), offsets);
-    fs::write(&path, text).map_err(|e| e.to_string())
-}
-
-pub fn parse_project_data_dir(json: &str) -> Option<PathBuf> {
-    let value = serde_json::from_str::<Value>(json).ok()?;
-    let raw = value.get("ProjectDataDirectory")?.as_str()?.trim();
-    (!raw.is_empty()).then(|| PathBuf::from(raw))
-}
-
-pub fn merge_project_data_dir(existing: Option<&str>, dir: Option<&std::path::Path>) -> String {
-    let mut root = existing
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default();
-    match dir {
-        Some(path) => {
-            let trimmed = path.to_string_lossy().trim().to_owned();
-            if trimmed.is_empty() {
-                root.remove("ProjectDataDirectory");
-            } else {
-                root.insert("ProjectDataDirectory".into(), Value::String(trimmed));
-            }
-        }
-        None => {
-            root.remove("ProjectDataDirectory");
-        }
-    }
-    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".into())
-}
-
-pub fn load_project_data_dir() -> Option<PathBuf> {
-    settings_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| parse_project_data_dir(&text))
-}
-
-pub fn save_project_data_dir(dir: Option<&std::path::Path>) -> Result<(), String> {
-    let Some(path) = settings_path() else {
-        return Err("无法定位设置目录。".into());
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).ok();
-    let text = merge_project_data_dir(existing.as_deref(), dir);
-    fs::write(&path, text).map_err(|e| e.to_string())
 }
 
 /// Display bounds of every connected monitor in logical pixels.
@@ -590,14 +442,9 @@ pub fn display_rects(cx: &App) -> Vec<Rect> {
 mod tests {
     // `super::*` would pull in `gpui::test` and shadow the built-in `#[test]` attribute.
     use super::{
-        DockLayout, DockSide, DockState, FLOATING_DEFAULT_WIDTH, INDICATOR_MARGIN,
-        MAX_DOMAIN_OFFSET, RATIO_MAX, RATIO_MIN, Rect, SPLITTER, drag_size, floating_visible,
-        indicator_rect, layout_rects, merge_domain_offsets, merge_project_data_dir,
-        merge_settings, parse_domain_offsets, parse_project_data_dir, parse_settings,
-        preview_rect, ratio_from_drag, rubber,
+        DockLayout, DockSide, DockState, INDICATOR_MARGIN, Rect, SPLITTER, drag_size,
+        floating_visible, indicator_rect, layout_rects, preview_rect, ratio_from_drag, rubber,
     };
-    use serde_json::{Value, json};
-    use std::path::{Path, PathBuf};
 
     fn area() -> Rect {
         Rect::new(4., 4., 1000., 600.)
@@ -704,12 +551,18 @@ mod tests {
         let mut host = DockState::default();
         host.horizontal_ratio = 0.6;
         host.vertical_ratio = 0.25;
-        let preview = preview_rect(area(), &host, DockSide::Right);
-        assert!((preview.w - 400.).abs() < 1e-9);
-        assert_eq!(preview.x, 604.);
-        let preview = preview_rect(area(), &host, DockSide::Bottom);
-        assert!((preview.h - 450.).abs() < 1e-9);
-        assert_eq!(preview.y, 154.);
+        let pane_right = preview_rect(area(), &host, DockSide::Right, false);
+        assert!((pane_right.w - 400.).abs() < 1e-9);
+        assert_eq!(pane_right.x, 604.);
+        let main_right = preview_rect(area(), &host, DockSide::Right, true);
+        assert!((main_right.w - 600.).abs() < 1e-9);
+        assert_eq!(main_right.x, 404.);
+        let pane_bottom = preview_rect(area(), &host, DockSide::Bottom, false);
+        assert!((pane_bottom.h - 450.).abs() < 1e-9);
+        assert_eq!(pane_bottom.y, 154.);
+        let main_bottom = preview_rect(area(), &host, DockSide::Bottom, true);
+        assert!((main_bottom.h - 150.).abs() < 1e-9);
+        assert_eq!(main_bottom.y, 454.);
     }
 
     #[test]
@@ -719,99 +572,5 @@ mod tests {
         assert!(floating_visible(&displays, 1800, 1040));
         assert!(!floating_visible(&displays, 1900, 0));
         assert!(!floating_visible(&displays, -200, 0));
-    }
-
-    #[test]
-    fn settings_roundtrip_and_merge_keep_other_keys() {
-        let mut panel = DockState::default();
-        panel.horizontal_ratio = 0.5168;
-        panel.floating_x = Some(120);
-        panel.floating_y = Some(-40);
-        let mut pdf = DockState::default();
-        pdf.layout = DockLayout::Floating;
-        pdf.last_docked = DockLayout::LeftRight;
-        pdf.floating_width = 930.5;
-        pdf.floating_height = 620.5;
-        pdf.floating_maximized = true;
-
-        let existing = r#"{"Language": false, "PanelDock": null, "DomainColorGroupingMode": 1}"#;
-        let merged = merge_settings(Some(existing), &panel, &pdf);
-        let value: Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(value["Language"], json!(false));
-        assert_eq!(value["DomainColorGroupingMode"], json!(1));
-        assert_eq!(value["PanelDock"]["Layout"], json!(0));
-        assert_eq!(value["PanelDock"]["Side"], json!(1));
-        assert_eq!(value["PdfDock"]["Layout"], json!(2));
-
-        let (restored_panel, restored_pdf) = parse_settings(&merged);
-        assert_eq!(restored_panel.unwrap(), panel);
-        assert_eq!(restored_pdf.unwrap(), pdf);
-    }
-
-    #[test]
-    fn invalid_or_out_of_range_settings_are_sanitized() {
-        let json = r#"{
-            "PanelDock": {"Layout": 0, "LastDocked": 2, "Side": 1},
-            "PdfDock": {"Layout": 1, "LastDocked": 1, "Side": 2, "HorizontalRatio": 9.0,
-                        "VerticalRatio": -3.0, "FloatingWidth": null}
-        }"#;
-        let (panel, pdf) = parse_settings(json);
-        assert!(panel.is_none(), "LastDocked == Floating is rejected");
-        let pdf = pdf.unwrap();
-        assert_eq!(pdf.layout, DockLayout::TopBottom);
-        assert_eq!(pdf.side, DockSide::Top);
-        assert_eq!(pdf.horizontal_ratio, RATIO_MAX);
-        assert_eq!(pdf.vertical_ratio, RATIO_MIN);
-        assert_eq!(pdf.floating_width, FLOATING_DEFAULT_WIDTH);
-        assert!(pdf.pane_open);
-        assert_eq!(parse_settings("not json").0, None);
-        assert_eq!(parse_settings(r#"{"PdfDock": {"Layout": 7, "LastDocked": 0, "Side": 0}}"#).1, None);
-    }
-
-    #[test]
-    fn domain_offsets_parse_sanitize_and_merge() {
-        assert_eq!(parse_domain_offsets("not json"), [8, 8]);
-        assert_eq!(parse_domain_offsets(r#"{"Language": false}"#), [8, 8]);
-        assert_eq!(
-            parse_domain_offsets(r#"{"DomainAnnotationHorizontalOffset": 48, "DomainAnnotationVerticalOffset": 75}"#),
-            [48, 75]
-        );
-        assert_eq!(
-            parse_domain_offsets(r#"{"DomainAnnotationHorizontalOffset": -12.4, "DomainAnnotationVerticalOffset": 5000}"#),
-            [0, MAX_DOMAIN_OFFSET]
-        );
-        assert_eq!(
-            parse_domain_offsets(r#"{"DomainAnnotationHorizontalOffset": "48", "DomainAnnotationVerticalOffset": null}"#),
-            [8, 8]
-        );
-
-        let existing = r#"{"Language": false, "DomainColorGroupingMode": 1, "DomainAnnotationHorizontalOffset": 48, "DomainAnnotationVerticalOffset": 75}"#;
-        let merged = merge_domain_offsets(Some(existing), [12, 30]);
-        let value: Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(value["Language"], json!(false));
-        assert_eq!(value["DomainColorGroupingMode"], json!(1));
-        assert_eq!(value["DomainAnnotationHorizontalOffset"], json!(12));
-        assert_eq!(value["DomainAnnotationVerticalOffset"], json!(30));
-        assert_eq!(parse_domain_offsets(&merged), [12, 30]);
-    }
-
-    #[test]
-    fn project_data_dir_roundtrip_and_merge_keep_other_keys() {
-        assert_eq!(parse_project_data_dir("not json"), None);
-        assert_eq!(parse_project_data_dir(r#"{"ProjectDataDirectory": "   "}"#), None);
-
-        let existing = r#"{"Language": true, "DomainAnnotationHorizontalOffset": 10}"#;
-        let custom = Path::new(r"D:\MyData\aCRF");
-        let saved = merge_project_data_dir(Some(existing), Some(custom));
-        let value: Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(value["Language"], json!(true));
-        assert_eq!(value["DomainAnnotationHorizontalOffset"], json!(10));
-        assert_eq!(parse_project_data_dir(&saved), Some(PathBuf::from(r"D:\MyData\aCRF")));
-
-        let reset = merge_project_data_dir(Some(&saved), None);
-        let reset_val: Value = serde_json::from_str(&reset).unwrap();
-        assert_eq!(reset_val["Language"], json!(true));
-        assert!(reset_val.get("ProjectDataDirectory").is_none());
-        assert_eq!(parse_project_data_dir(&reset), None);
     }
 }

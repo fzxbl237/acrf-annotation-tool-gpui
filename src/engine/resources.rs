@@ -81,6 +81,19 @@ pub fn font_bytes(face: FontFace) -> Option<&'static [u8]> {
     }
 }
 
+pub fn font_face(face: FontFace) -> Option<&'static ttf_parser::Face<'static>> {
+    static REGULAR: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    static BOLD: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    static UNICODE: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    let slot = match face {
+        FontFace::Regular => &REGULAR,
+        FontFace::Bold => &BOLD,
+        FontFace::Unicode => &UNICODE,
+    };
+    slot.get_or_init(|| font_bytes(face).and_then(|b| ttf_parser::Face::parse(b, 0).ok()))
+        .as_ref()
+}
+
 pub fn startup_font_bytes() -> Vec<Cow<'static, [u8]>> {
     let mut out = Vec::new();
     for face in [FontFace::Regular, FontFace::Bold] {
